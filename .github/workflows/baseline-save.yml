@@ -1,0 +1,135 @@
+name: Save baselines (issue 16 smoke)
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install CoverWhy (verified main commit 980b9d4)
+        run: |
+          python3 -m pip install --quiet \
+            "https://github.com/shoubhitroy-create/coverwhy/archive/980b9d4fbe83786b241580693df8a34ea61cb485.zip"
+      - name: Generate Go and Python coverage reports
+        run: |
+          set -euo pipefail
+          go test -coverprofile=base.out ./...
+          python3 -m pip install --quiet coverage==7.18.0 pytest==8.3.4
+          coverage run --rcfile=.coverwhy.coveragerc -m pytest
+          coverage json --rcfile=.coverwhy.coveragerc -o base.json
+      - name: Create immutable Go and Python baseline bundles
+        id: manifest
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          WORKFLOW: ${{ github.workflow }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          GO_VER="$(go env GOVERSION)"
+          PY_VER="$(python3 -c 'import platform; print(platform.python_version())')"
+          COV_VER="$(python3 -c 'import coverage; print(coverage.__version__)')"
+          coverwhy-baseline create \
+            --report base.out \
+            --bundle-dir .coverwhy-baseline \
+            --commit-sha "$COMMIT_SHA" \
+            --git-dir . \
+            --repository "$REPOSITORY" \
+            --branch "$BRANCH" \
+            --workflow "$WORKFLOW" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --format go \
+            --toolchain "$GO_VER" \
+            --test-command "go test -coverprofile=base.out ./..." \
+            --config-file go.mod \
+            --config-root . \
+            --test-status passed
+          echo "go_cache_key=$(python3 -c 'import json; print(json.load(open(".coverwhy-baseline/manifest.json"))["cache_key"])')" >> "$GITHUB_OUTPUT"
+          echo "go_artifact_name=$(python3 -c 'import json; print(json.load(open(".coverwhy-baseline/manifest.json"))["artifact_name"])')" >> "$GITHUB_OUTPUT"
+          coverwhy-baseline create \
+            --report base.json \
+            --bundle-dir .coverwhy-baseline-py \
+            --commit-sha "$COMMIT_SHA" \
+            --git-dir . \
+            --repository "$REPOSITORY" \
+            --branch "$BRANCH" \
+            --workflow "$WORKFLOW" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --format coverage-py \
+            --toolchain "python${PY_VER}+coverage${COV_VER}" \
+            --test-command "coverage run --rcfile=.coverwhy.coveragerc -m pytest && coverage json --rcfile=.coverwhy.coveragerc -o base.json" \
+            --config-file .coverwhy.coveragerc \
+            --config-root . \
+            --test-status passed
+          echo "py_cache_key=$(python3 -c 'import json; print(json.load(open(".coverwhy-baseline-py/manifest.json"))["cache_key"])')" >> "$GITHUB_OUTPUT"
+          echo "py_artifact_name=$(python3 -c 'import json; print(json.load(open(".coverwhy-baseline-py/manifest.json"))["artifact_name"])')" >> "$GITHUB_OUTPUT"
+      - name: Repro defect — upload hidden dir WITHOUT include-hidden-files (v4.6.2)
+        id: broken_upload_v4
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: broken-go-v4
+          path: .coverwhy-baseline/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Repro defect — upload hidden dir WITHOUT include-hidden-files (v7.0.2)
+        id: broken_upload_v7
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: broken-go-v7
+          path: .coverwhy-baseline/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Verify defect reproduced on both v4.6.2 and v7.0.2
+        env:
+          OUT_V4: ${{ steps.broken_upload_v4.outcome }}
+          OUT_V7: ${{ steps.broken_upload_v7.outcome }}
+        run: |
+          echo "broken_upload_v4=$OUT_V4"
+          echo "broken_upload_v7=$OUT_V7"
+          test "$OUT_V4" = "failure"
+          test "$OUT_V7" = "failure"
+      - name: Fixed upload — Go baseline artifact WITH include-hidden-files=true (v4.6.2)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.manifest.outputs.go_artifact_name }}
+          path: .coverwhy-baseline/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: error
+      - name: Fixed upload — Python baseline artifact WITH include-hidden-files=true (v7.0.2)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.manifest.outputs.py_artifact_name }}
+          path: .coverwhy-baseline-py/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: error
+      - name: Save Go baseline to actions/cache
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .coverwhy-baseline
+          key: ${{ steps.manifest.outputs.go_cache_key }}
+      - name: Save Python baseline to actions/cache
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .coverwhy-baseline-py
+          key: ${{ steps.manifest.outputs.py_cache_key }}
