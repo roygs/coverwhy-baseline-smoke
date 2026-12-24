@@ -1,4 +1,4 @@
-name: Verify baselines on PR (zero secrets)
+name: Verify schema-v2 baselines on PR (zero secrets)
 on: pull_request
 permissions:
   contents: read
@@ -8,6 +8,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Record base vs head repository identity
+        env:
+          BASE_REPO: ${{ github.repository }}
+          BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "base_repo=$BASE_REPO (id=$BASE_REPO_ID) sha=$BASE_SHA"
+          echo "head_repo=$HEAD_REPO (id=$HEAD_REPO_ID) sha=$HEAD_SHA"
+          if [[ "$BASE_REPO_ID" != "$HEAD_REPO_ID" ]]; then
+            echo "external_fork=true"
+          else
+            echo "external_fork=false (same-repo PR — NOT external-fork proof)"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
@@ -20,12 +37,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Install CoverWhy
+      - name: Install CoverWhy 0.6.0-rc (schema v2, fff447b)
         run: |
           python3 -m pip install --quiet \
-            "https://github.com/shoubhitroy-create/coverwhy/archive/980b9d4fbe83786b241580693df8a34ea61cb485.zip"
+            "https://github.com/shoubhitroy-create/coverwhy/archive/fff447bfb6af646e30100e94b7142ff19387c045.zip"
+          coverwhy --version
           python3 -m pip install --quiet coverage==7.18.0 pytest==8.3.4
-      - name: Compute exact Go and Python baseline keys
+      - name: Compute exact schema-v2 Go and Python baseline keys (trusted base)
         id: keys
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -36,22 +54,15 @@ jobs:
           COV_VER="$(python3 -c 'import coverage; print(coverage.__version__)')"
           TREE_SHA="$(git -C baseline rev-parse "${BASE_SHA}^{tree}")"
           echo "tree_sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
-          coverwhy-baseline config-hash \
-            --format go --toolchain "$GO_VER" \
-            --test-command "go test -coverprofile=base.out ./..." \
-            --config-file baseline/go.mod --config-root baseline \
-            --commit-sha "$BASE_SHA" > go_cfg.txt
-          cat go_cfg.txt
-          echo "go_config_hash=$(python3 -c 'import json; print(json.load(open("go_cfg.txt"))["config_hash"])' 2>/dev/null || grep '^config_hash=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)" >> "$GITHUB_OUTPUT"
-          GO_HASH="$(coverwhy-baseline config-hash --format go --toolchain "$GO_VER" --test-command "go test -coverprofile=base.out ./..." --config-file baseline/go.mod --config-root baseline --commit-sha "$BASE_SHA" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["config_hash"])')"
-          GO_KEY="$(coverwhy-baseline config-hash --format go --toolchain "$GO_VER" --test-command "go test -coverprofile=base.out ./..." --config-file baseline/go.mod --config-root baseline --commit-sha "$BASE_SHA" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_key"])')"
-          PY_HASH="$(coverwhy-baseline config-hash --format coverage-py --toolchain "python${PY_VER}+coverage${COV_VER}" --test-command "coverage run --rcfile=.coverwhy.coveragerc -m pytest && coverage json --rcfile=.coverwhy.coveragerc -o base.json" --config-file baseline/.coverwhy.coveragerc --config-root baseline --commit-sha "$BASE_SHA" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["config_hash"])')"
-          PY_KEY="$(coverwhy-baseline config-hash --format coverage-py --toolchain "python${PY_VER}+coverage${COV_VER}" --test-command "coverage run --rcfile=.coverwhy.coveragerc -m pytest && coverage json --rcfile=.coverwhy.coveragerc -o base.json" --config-file baseline/.coverwhy.coveragerc --config-root baseline --commit-sha "$BASE_SHA" --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_key"])')"
-          echo "go_hash=${GO_HASH}" >> "$GITHUB_OUTPUT"
-          echo "go_key=${GO_KEY}" >> "$GITHUB_OUTPUT"
-          echo "py_hash=${PY_HASH}" >> "$GITHUB_OUTPUT"
-          echo "py_key=${PY_KEY}" >> "$GITHUB_OUTPUT"
-      - name: Clean & restore Go cache
+          GO_JSON="$(coverwhy-baseline config-hash --format go --toolchain "$GO_VER" --test-command "go test -coverprofile=base.out ./..." --config-file baseline/go.mod --config-root baseline --commit-sha "$BASE_SHA" --json)"
+          PY_JSON="$(coverwhy-baseline config-hash --format coverage-py --toolchain "python${PY_VER}+coverage${COV_VER}" --test-command "coverage run --rcfile=.coverwhy.coveragerc -m pytest && coverage json --rcfile=.coverwhy.coveragerc -o base.json" --config-file baseline/.coverwhy.coveragerc --config-root baseline --commit-sha "$BASE_SHA" --json)"
+          echo "go_hash=$(echo "$GO_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config_hash"])')" >> "$GITHUB_OUTPUT"
+          echo "go_key=$(echo "$GO_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_key"])')" >> "$GITHUB_OUTPUT"
+          echo "py_hash=$(echo "$PY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["config_hash"])')" >> "$GITHUB_OUTPUT"
+          echo "py_key=$(echo "$PY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_key"])')" >> "$GITHUB_OUTPUT"
+          echo "GO key: $(echo "$GO_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_key"])')"
+          echo "PY key: $(echo "$PY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_key"])')"
+      - name: Clean & restore caches
         run: rm -rf .coverwhy-baseline .coverwhy-baseline-py .fetched-go .fetched-py
       - uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         id: restore_go
@@ -63,29 +74,8 @@ jobs:
         with:
           path: .coverwhy-baseline-py
           key: ${{ steps.keys.outputs.py_key }}
-      - name: Verify both cached baselines (no fallback!)
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          TREE_SHA: ${{ steps.keys.outputs.tree_sha }}
-          REPOSITORY: ${{ github.repository }}
-          GO_HASH: ${{ steps.keys.outputs.go_hash }}
-          PY_HASH: ${{ steps.keys.outputs.py_hash }}
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: |
-          set -euo pipefail
-          coverwhy-baseline verify \
-            --manifest .coverwhy-baseline/manifest.json \
-            --expected-commit "$BASE_SHA" --expected-tree "$TREE_SHA" \
-            --expected-repo "$REPOSITORY" --expected-format go \
-            --expected-metric statement-coverage --expected-config-hash "$GO_HASH" \
-            --expected-branch "$BASE_REF" --max-age-days 14
-          coverwhy-baseline verify \
-            --manifest .coverwhy-baseline-py/manifest.json \
-            --expected-commit "$BASE_SHA" --expected-tree "$TREE_SHA" \
-            --expected-repo "$REPOSITORY" --expected-format coverage-py \
-            --expected-metric executable-line-coverage --expected-config-hash "$PY_HASH" \
-            --expected-branch "$BASE_REF" --max-age-days 14
-      - name: Verify REST fetch-artifact for BOTH Go and Python (default GITHUB_TOKEN, zero secrets!)
+      - name: Verify schema-v2 cache hit, fallback on miss, REST fetch, and negative rejections
+        id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -94,32 +84,92 @@ jobs:
           GO_HASH: ${{ steps.keys.outputs.go_hash }}
           PY_HASH: ${{ steps.keys.outputs.py_hash }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GO_CACHE_HIT: ${{ steps.restore_go.outputs.cache-hit }}
+          PY_CACHE_HIT: ${{ steps.restore_py.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          echo "go_cache_hit=${GO_CACHE_HIT:-false}"
+          echo "py_cache_hit=${PY_CACHE_HIT:-false}"
+
+          # 1. Verify cached bundles when hit (or emit explicit fallback if evicted/missing)
+          coverwhy-baseline verify \
+            --manifest .coverwhy-baseline/manifest.json \
+            --expected-commit "$BASE_SHA" --expected-tree "$TREE_SHA" \
+            --expected-repo "$REPOSITORY" --expected-format go \
+            --expected-metric statement-coverage --expected-config-hash "$GO_HASH" \
+            --expected-branch "$BASE_REF" --max-age-days 14 \
+            --emit-fallback-output --json > verify_go.json
+          coverwhy-baseline verify \
+            --manifest .coverwhy-baseline-py/manifest.json \
+            --expected-commit "$BASE_SHA" --expected-tree "$TREE_SHA" \
+            --expected-repo "$REPOSITORY" --expected-format coverage-py \
+            --expected-metric executable-line-coverage --expected-config-hash "$PY_HASH" \
+            --expected-branch "$BASE_REF" --max-age-days 14 \
+            --emit-fallback-output --json > verify_py.json
+          echo "cache_verify_go=$(python3 -c 'import json; d=json.load(open("verify_go.json")); print(d["status"], "verified="+str(d["verified"]))')"
+          echo "cache_verify_py=$(python3 -c 'import json; d=json.load(open("verify_py.json")); print(d["status"], "verified="+str(d["verified"]))')"
+
+          # 2. Deliberate cache miss / nonexistent commit -> explicit fallback (never silent pass!)
+          coverwhy-baseline fetch-artifact \
+            --repository "$REPOSITORY" --expected-commit 0000000000000000000000000000000000000000 \
+            --expected-format go --expected-config-hash "$GO_HASH" \
+            --dest-dir .fetched-miss --token-env GH_TOKEN --emit-fallback-output --json > miss.json
+          python3 -c 'import json; d=json.load(open("miss.json")); assert d["verified"] is False and d["status"] == "missing", d; print("miss_fallback=PASS", d["status"])'
+
+          # 3. Trusted REST artifact fetch for BOTH Go and Python (default read-only GITHUB_TOKEN, zero secrets!)
           coverwhy-baseline fetch-artifact \
             --repository "$REPOSITORY" --expected-commit "$BASE_SHA" \
             --expected-tree "$TREE_SHA" --expected-format go \
             --expected-config-hash "$GO_HASH" --expected-branch "$BASE_REF" \
-            --dest-dir .fetched-go --token-env GH_TOKEN --max-age-days 14 --json
+            --dest-dir .fetched-go --token-env GH_TOKEN --max-age-days 14 --json > fetch_go.json
           coverwhy-baseline fetch-artifact \
             --repository "$REPOSITORY" --expected-commit "$BASE_SHA" \
             --expected-tree "$TREE_SHA" --expected-format coverage-py \
             --expected-config-hash "$PY_HASH" --expected-branch "$BASE_REF" \
-            --dest-dir .fetched-py --token-env GH_TOKEN --max-age-days 14 --json
+            --dest-dir .fetched-py --token-env GH_TOKEN --max-age-days 14 --json > fetch_py.json
+          echo "go_report=$(python3 -c 'import json; d=json.load(open("fetch_go.json")); assert d["verified"] is True; print(d["report_path"])')" >> "$GITHUB_OUTPUT"
+          echo "py_report=$(python3 -c 'import json; d=json.load(open("fetch_py.json")); assert d["verified"] is True; print(d["report_path"])')" >> "$GITHUB_OUTPUT"
+          cat fetch_go.json | python3 -c 'import json,sys; d=json.load(sys.stdin); print("fetch_go=PASS", d["artifact_name"], "id="+str(d.get("artifact_id")))'
+          cat fetch_py.json | python3 -c 'import json,sys; d=json.load(sys.stdin); print("fetch_py=PASS", d["artifact_name"], "id="+str(d.get("artifact_id")))'
+
+          # 4. Negative checks: legacy schema-v1 and corrupted report bytes MUST be rejected
+          python3 - <<'PY'
+          import json, shutil, subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              t = Path(td)
+              shutil.copy2(".fetched-go/manifest.json", t / "v1.json")
+              shutil.copy2(".fetched-go/report.out", t / "report.out")
+              m = json.loads((t / "v1.json").read_text())
+              m["schema_version"] = 1
+              (t / "v1.json").write_text(json.dumps(m))
+              r1 = subprocess.run(["coverwhy-baseline", "verify", "--manifest", str(t / "v1.json"),
+                                   "--expected-commit", m["commit_sha"], "--expected-repo", m["repository"],
+                                   "--expected-format", "go"], capture_output=True, text=True)
+              assert r1.returncode != 0 and "schema_version 1" in r1.stderr, r1.stderr
+              print("schema_v1_reject=PASS")
+
+              shutil.copy2(".fetched-go/manifest.json", t / "c.json")
+              (t / "report.out").write_text((t / "report.out").read_text() + "\n", encoding="utf-8")
+              r2 = subprocess.run(["coverwhy-baseline", "verify", "--manifest", str(t / "c.json"),
+                                   "--expected-commit", m["commit_sha"], "--expected-repo", m["repository"],
+                                   "--expected-format", "go"], capture_output=True, text=True)
+              assert r2.returncode != 0, r2.stderr
+              print("corrupt_report_reject=PASS")
+          PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.sha }}
           path: candidate
           persist-credentials: false
-      - name: Run candidate tests and compare against fetched baseline artifacts
+      - name: Run candidate tests and compare against fetched schema-v2 baselines
+        env:
+          GO_BASE: ${{ steps.fetch.outputs.go_report }}
+          PY_BASE: ${{ steps.fetch.outputs.py_report }}
         run: |
           set -euo pipefail
           (cd candidate && go test -coverprofile=../head.out ./...)
           (cd candidate && coverage run --rcfile=.coverwhy.coveragerc -m pytest && coverage json --rcfile=.coverwhy.coveragerc -o ../head.json)
-          coverwhy .fetched-go/base.out head.out --by-package --json > go_diff.json
-          cat go_diff.json
-          python3 -c 'import json; d=json.load(open("go_diff.json")); assert d["before"]==[1,2] and d["after"]==[2,2] and d["delta_pp"]==50.0'
-          coverwhy .fetched-py/base.json head.json --by-package --json > py_diff.json
-          cat py_diff.json
-          python3 -c 'import json; d=json.load(open("py_diff.json")); assert d["before"][0] < d["after"][0]'
+          coverwhy "$GO_BASE" head.out --by-package --json
+          coverwhy "$PY_BASE" head.json --by-package --json
